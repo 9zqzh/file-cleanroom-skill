@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import __version__
+from .inplace import clean_in_place
 from .pdf_engine import sha256_file
 from .runner import load_answers, run_batch
 
@@ -122,6 +123,43 @@ def _cmd_apply(args: argparse.Namespace) -> int:
                     question_batch_size=args.question_batch_size, quiet=args.quiet)
     _print_summary(run)
     return 0 if run["summary"]["all_verified"] else 1
+
+
+def _cmd_clean(args: argparse.Namespace) -> int:
+    """New default: in-place cleaning, no backup; questions still gate writes."""
+    try:
+        answers: Dict[str, str] = {}
+        if args.answers:
+            answers = load_answers(Path(args.answers))
+        if args.resume:
+            if args.input:
+                print("--resume 时不需要再给 --input，会使用该次运行记录中的原始输入。", file=sys.stderr)
+                return 2
+            run = clean_in_place(
+                answers=answers, resume=args.resume, state_root=Path(args.state_dir) if args.state_dir else None,
+                question_batch_size=args.question_batch_size, quiet=args.quiet,
+            )
+        else:
+            if not args.input:
+                print("clean 需要至少一个 --input/-i（或使用 --resume 运行 ID）。", file=sys.stderr)
+                return 2
+            if args.answers and not args.quiet:
+                print("提示：提供了 --answers；会直接按给定选择进行单轮原位清理。", flush=True)
+            run = clean_in_place(
+                inputs=[Path(x) for x in args.input], answers=answers,
+                state_root=Path(args.state_dir) if args.state_dir else None,
+                run_id=args.run_id,
+                question_batch_size=args.question_batch_size, quiet=args.quiet,
+            )
+    except Exception as e:
+        print("原位清理失败：%s: %s" % (type(e).__name__, e), file=sys.stderr)
+        return 3
+    _print_summary(run)
+    if run.get("mode") == "in_place":
+        return 0 if run.get("summary", {}).get("all_verified") else 1
+    if run.get("mode") == "in_place_pending":
+        return 0
+    return 1
 
 
 def _cmd_commit(args: argparse.Namespace) -> int:
@@ -259,6 +297,18 @@ def build_parser() -> argparse.ArgumentParser:
     cp.add_argument("--dry-run", action="store_true", help="只检查能否提交，不写文件")
     cp.set_defaults(func=_cmd_commit)
 
+    cl = sub.add_parser(
+        "clean",
+        help="【默认】直接原位清理：通过校验后原子写回原文件，无备份；有不确定项时先只读分析并出选择题，答完再写回",
+    )
+    cl.add_argument("--input", "-i", action="append", default=[], help="输入目录或文件，可重复；resume 时省略")
+    cl.add_argument("--answers", "-a", default=None, help="可选 decisions.json / answers.json；若所有待决项已答，立即原位写回")
+    cl.add_argument("--resume", default=None, help="继续某个待决的运行（打印的 RUN_ID，或运行目录路径）；与 --answers 配合")
+    cl.add_argument("--state-dir", default=None, help=argparse.SUPPRESS)
+    cl.add_argument("--run-id", default=None, help=argparse.SUPPRESS)
+    cl.add_argument("--question-batch-size", type=int, default=40)
+    cl.add_argument("--quiet", action="store_true")
+    cl.set_defaults(func=_cmd_clean)
     return p
 
 
