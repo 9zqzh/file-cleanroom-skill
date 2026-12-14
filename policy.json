@@ -1,0 +1,10 @@
+{
+  "schema": "cleanroom.policy.v1",
+  "updated_at": "2026-12-15",
+  "default_command": "clean",
+  "default_mode": "in_place",
+  "create_backup": false,
+  "retain_extra_copies_after_success": false,
+  "uncertain_policy": "ask_user_before_any_write_for_the_pending_batch",
+  "authorization": "用户审阅样例清理效果后明确指示：以后直接在原文件原路径修改，不用另外备份。"
+}
