@@ -1,0 +1,5 @@
+# Versions used for the delivered sample verification on Python 3.9 (Windows).
+PyMuPDF==1.26.5
+pypdf==6.18.0
+Pillow==11.3.0
+numpy==1.23.5
