@@ -1,0 +1,9 @@
+# Normalise text files in the repository; keep document/image fixtures binary.
+* text=auto
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.tiff binary
+
