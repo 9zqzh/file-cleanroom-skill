@@ -9,6 +9,7 @@ from pathlib import Path
 import fitz
 
 from cleanroom.pdf_engine import process_pdf, sha256_file
+from cleanroom.inplace import clean_in_place
 from cleanroom.pdfops import strip_watermark_artifacts
 
 
@@ -134,6 +135,88 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(r["questions"][0]["status"], "open")
             self.assertEqual(len(r["answer_warnings"]), 1)
             self.assertTrue(r["verified"])
+
+
+class InPlacePolicyTests(unittest.TestCase):
+    """User-authorised default: verified direct writes, no backups."""
+
+    def test_no_question_direct_in_place_write_no_backup(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src_dir = t / "originals"
+            src_dir.mkdir()
+            src = src_dir / "note.pdf"
+            _make_one_page_watermark_pdf(src)
+            before = sha256_file(src)
+            run = clean_in_place([src_dir], {}, state_root=t / "state", quiet=True)
+            self.assertEqual(run["mode"], "in_place")
+            self.assertTrue(run["summary"]["all_verified"])
+            self.assertEqual(run["summary"]["files_written_in_place"], 1)
+            self.assertEqual(run["summary"]["watermark_blocks_removed"], 1)
+            self.assertFalse(run["backup_created"])
+            self.assertFalse(run["summary"]["backup_created"])
+            self.assertNotEqual(sha256_file(src), before)  # original path rewritten
+            rec = run["records"][0]
+            self.assertEqual(Path(rec["output"]), src)
+            self.assertTrue(rec["in_place_committed"])
+            self.assertEqual(sha256_file(src), rec["output_sha256"])
+            self.assertEqual(rec["original_sha256_before"], before)
+            d = fitz.open(src)
+            self.assertEqual(len(d), 1)
+            self.assertEqual(d[0].get_text().strip(), "Keep these words unchanged.")
+            d.close()
+            # No backup/temp files beside the original; no staged PDF copies remain.
+            self.assertEqual(sorted(p.name for p in src_dir.iterdir()), ["note.pdf"])
+            self.assertEqual(list((t / "state").rglob("*.pdf")), [])
+            self.assertTrue((t / "state").exists())
+
+    def test_uncertain_question_blocks_all_writes_then_resume_commits(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            src_dir = t / "originals"
+            src_dir.mkdir()
+            src = src_dir / "two_pages.pdf"
+            _make_two_page_pdf(src)
+            before = sha256_file(src)
+            state = t / "state"
+            first = clean_in_place([src_dir], {}, state_root=state, quiet=True)
+            self.assertEqual(first["mode"], "in_place_pending")
+            self.assertFalse(first["summary"]["applied"])
+            self.assertEqual(first["summary"]["cleaned_files"], 0)
+            self.assertEqual(first["summary"]["files_written_in_place"], 0)
+            self.assertEqual(first["proposed_summary"]["watermark_blocks_removed"], 2)
+            self.assertEqual(first["proposed_summary"]["questions_open"], 1)
+            self.assertEqual(sha256_file(src), before)  # nothing written while unresolved
+            html = (Path(first["working_dir"]) / "清理报告.html").read_text(encoding="utf-8")
+            self.assertIn("原文件暂未改写", html)
+            self.assertIn("尚未改写任何原文件", html)
+            self.assertEqual(len(first["questions"]), 1)
+            qid = first["questions"][0]["id"]
+            self.assertEqual(first["questions"][0]["page"], 2)
+            # Resume with explicit user choice -> in-place commit of both cleanups.
+            second = clean_in_place(resume=first["run_id"], answers={qid: "delete"}, state_root=state, quiet=True)
+            self.assertEqual(second["mode"], "in_place")
+            self.assertTrue(second["summary"]["all_verified"])
+            self.assertEqual(second["summary"]["files_written_in_place"], 1)
+            self.assertEqual(second["summary"]["blank_pages_deleted"], 1)
+            self.assertEqual(second["summary"]["watermark_blocks_removed"], 2)
+            self.assertEqual(second["summary"]["questions_open"], 0)
+            self.assertFalse(second["summary"]["backup_created"])
+            self.assertNotEqual(sha256_file(src), before)
+            self.assertEqual(sha256_file(src), second["records"][0]["output_sha256"])
+            d = fitz.open(src)
+            self.assertEqual(len(d), 1)
+            self.assertEqual(d[0].get_text().strip(), "Question 1: what is 1 + 1 ?\nAnswer: 2")
+            d.close()
+            self.assertEqual(sorted(p.name for p in src_dir.iterdir()), ["two_pages.pdf"])
+            self.assertEqual(list(state.rglob("*.pdf")), [])  # candidate copies were removed
+            commit_log = list(state.glob("*/_report/in_place_commit.json"))
+            self.assertEqual(len(commit_log), 1)
+            self.assertIn('"backup_created": false', commit_log[0].read_text(encoding="utf-8"))
+            # Completed in-place run is terminal: asking to resume again never writes twice.
+            again = clean_in_place(resume=first["run_id"], answers={}, state_root=state, quiet=True)
+            self.assertEqual(again["mode"], "in_place")
+            self.assertEqual(again["summary"]["files_written_in_place"], 1)
 
 
 if __name__ == "__main__":
