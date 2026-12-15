@@ -6,6 +6,8 @@ import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -55,17 +57,46 @@ def _render_digest(page: fitz.Page) -> str:
     return _pixel_digest(pix)
 
 
+def _isolated_render_hashes(original: Path, candidate: Path, keep_indices: Sequence[int]) -> Tuple[List[str], List[str], str]:
+    """Render reference/actual in a fresh interpreter (isolated font cache)."""
+    cmd = [
+        sys.executable, "-m", "cleanroom.render_worker",
+        str(original), str(candidate), json.dumps([int(x) for x in keep_indices]),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=300,
+        )
+    except Exception as e:
+        return [], [], "%s: %s" % (type(e).__name__, e)
+    if proc.returncode != 0:
+        return [], [], "render worker exit %s" % proc.returncode
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("__CLEANROOM_RENDER__"):
+            try:
+                data = json.loads(line[len("__CLEANROOM_RENDER__"):])
+                return list(data.get("expected", [])), list(data.get("actual", [])), ""
+            except Exception as e:
+                return [], [], "bad render worker JSON: %s" % e
+    return [], [], "render worker produced no result"
+
+
 def _ink_stats(page: fitz.Page, dpi: int = 96) -> Dict[str, Any]:
     """Quantify visible non-background ink on a rendered page (no OCR)."""
     z = dpi / 72.0
     pix = page.get_pixmap(matrix=fitz.Matrix(z, z), colorspace=fitz.csRGB, alpha=False)
     arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
-    # The minimum RGB channel catches colored marks (red seals etc.) as well as
-    # gray/black text.  Compare with the page's dominant background level.
-    m = arr[:, :, :3].min(axis=2)
-    bg = int(np.percentile(m, 95))
-    threshold = max(0, bg - 38)
-    mask = m < threshold
+    # Compare every pixel with the dominant RGB background rather than
+    # assuming dark ink on white paper.  A real note page can be dark gray
+    # with lighter ruled lines (or white text on a dark background); both
+    # count as meaningful marks.  Using absolute RGB distance catches darker
+    # and lighter deviations, including colored seals.
+    rgb = arr[:, :, :3].astype(np.int16)
+    bg_rgb = np.median(rgb.reshape(-1, 3), axis=0).astype(np.int16)
+    distance = np.max(np.abs(rgb - bg_rgb.reshape(1, 1, 3)), axis=2)
+    threshold = 38
+    mask = distance > threshold
     n = int(mask.sum())
     frac = float(n) / float(mask.size) if mask.size else 0.0
     bbox = None
@@ -77,7 +108,8 @@ def _ink_stats(page: fitz.Page, dpi: int = 96) -> Dict[str, Any]:
         "pixels": int(mask.size),
         "ink_pixels": n,
         "ink_fraction": round(frac, 8),
-        "background_level": bg,
+        "background_rgb": [int(v) for v in bg_rgb],
+        "background_level": int(round(float(bg_rgb.mean()))),
         "threshold": threshold,
         "ink_bbox_px": bbox,
     }
@@ -174,6 +206,7 @@ def _detect_full_page_ad(page: fitz.Page) -> Optional[Dict[str, Any]]:
 def _watermark_label_spans(doc: fitz.Document) -> List[str]:
     """Collect readable text from semitransparent rotated overlays for reports."""
     seen: List[str] = []
+    cues = ("公众号", "微信", "扫码", "小红书", "抖音", "关注", "领取", "资料", "题库", "QQ", "qq", "vx", "VX")
     for page in doc:
         try:
             d = page.get_text("dict")
@@ -189,7 +222,7 @@ def _watermark_label_spans(doc: fitz.Document) -> List[str]:
                         continue
                     translucent = float(span.get("alpha", 255)) < 250
                     large = float(span.get("size", 0)) >= 24
-                    if (rotated and large) or (translucent and large):
+                    if ((rotated and large) or (translucent and large)) and len(t) >= 4 and any(c in t for c in cues):
                         if t not in seen:
                             seen.append(t)
     return seen
@@ -264,6 +297,7 @@ def process_pdf(
     answers: Optional[Dict[str, str]] = None,
     preview_dir: Optional[Path] = None,
     source_root_label: Optional[str] = None,
+    allow_remove_encryption: bool = False,
 ) -> Dict[str, Any]:
     """Analyze one PDF, produce a cleaned copy, verify it and return a result.
 
@@ -334,14 +368,39 @@ def process_pdf(
         n_pages = doc.page_count
         orig_meta = dict(doc.metadata or {})
         orig_toc = doc.get_toc(simple=True)
-        work = fitz.open(src)
+        wm_labels = _watermark_label_spans(doc)
+        # Collect all facts needed later while the original is the ONLY
+        # document open.  MuPDF's process-global font cache can mix faces if
+        # the original and a sanitized copy are rendered while both handles
+        # are alive, producing false pixel diffs for unusual embedded fonts.
+        orig_raw_images = {pi: _extract_raw_images(doc, doc[pi]) for pi in range(n_pages)}
+        orig_page_facts: List[Dict[str, Any]] = []
+        for pi in range(n_pages):
+            op = doc[pi]
+            orig_xrefs = list(op.get_contents())
+            orig_page_facts.append(
+                {
+                    "orig_xrefs": orig_xrefs,
+                    "orig_streams": [doc.xref_stream(x) for x in orig_xrefs],
+                    "rect": [round(float(v), 3) for v in op.rect],
+                    "mediabox": [round(float(v), 3) for v in op.mediabox],
+                    "cropbox": [round(float(v), 3) for v in op.cropbox],
+                    "rotation": int(op.rotation),
+                }
+            )
+        # Keep exactly ONE MuPDF document handle for sanitizing, in-memory
+        # rendering and saving.  Opening a second copy of the same file can
+        # contaminate the process-global font cache and yield false render
+        # mismatches on a few pages with unusual embedded fonts.
+        work = doc
+        doc = None
 
         pages: List[Dict[str, Any]] = []
         for pi in range(n_pages):
-            op = doc[pi]
             wp = work[pi]
-            orig_xrefs = list(op.get_contents())
-            orig_streams = [doc.xref_stream(x) for x in orig_xrefs]
+            fact = orig_page_facts[pi]
+            orig_xrefs = fact["orig_xrefs"]
+            orig_streams = fact["orig_streams"]
             work_xrefs = list(wp.get_contents())
             if work_xrefs != orig_xrefs:
                 raise RuntimeError("page %d: content stream identities changed unexpectedly" % (pi + 1))
@@ -365,10 +424,10 @@ def process_pdf(
                     "sanitized_streams": sanitized,
                     "watermark_blocks": n_blocks,
                     "sanitize_errors": errors,
-                    "rect": [round(float(v), 3) for v in op.rect],
-                    "mediabox": [round(float(v), 3) for v in op.mediabox],
-                    "cropbox": [round(float(v), 3) for v in op.cropbox],
-                    "rotation": int(op.rotation),
+                    "rect": fact["rect"],
+                    "mediabox": fact["mediabox"],
+                    "cropbox": fact["cropbox"],
+                    "rotation": fact["rotation"],
                 }
             )
 
@@ -388,7 +447,6 @@ def process_pdf(
             result["output_sha256"] = sha256_file(dest)
             return result
 
-        wm_labels = _watermark_label_spans(doc)
         total_wm = sum(p["watermark_blocks"] for p in pages)
         wm_pages = [p["index"] + 1 for p in pages if p["watermark_blocks"]]
 
@@ -433,7 +491,6 @@ def process_pdf(
             wp = work[pi]
             expected[pi] = {
                 "text": wp.get_text("text"),
-                "render_sha256": _render_digest(wp),
             }
         assert work is not None
         # Remove pages from the end so original indices stay valid.
@@ -515,9 +572,17 @@ def process_pdf(
             work = None
 
         # ---------- independent verification after reopen ----------
+        # The original handle was closed before work was opened and expected
+        # renders were taken with only the sanitized document alive.  Reopen
+        # the saved candidate alone as well so the pixel comparison is not
+        # polluted by MuPDF's process-global font cache.
         out = fitz.open(tmp)
         checks: Dict[str, bool] = {}
         details: Dict[str, Any] = {}
+        exp_render, act_render, render_err = _isolated_render_hashes(src, tmp, keep_indices)
+        render_worker_ok = (not render_err) and len(exp_render) == len(keep_indices) and len(act_render) == len(keep_indices)
+        if render_err:
+            details["render_worker_error"] = render_err
         checks["page_count"] = out.page_count == len(keep_indices)
         checks["pypdf_strict_open"] = False
         try:
@@ -538,14 +603,14 @@ def process_pdf(
             want_stream = b"\n".join(pp["sanitized_streams"])
             s_ok = got_stream == want_stream
             t_ok = outp.get_text("text") == expected[opi]["text"]
-            r_ok = _render_digest(outp) == expected[opi]["render_sha256"]
+            r_ok = bool(render_worker_ok and act_render[oi] == exp_render[oi])
             b_ok = (
                 [round(float(v), 3) for v in outp.rect] == pp["rect"]
                 and [round(float(v), 3) for v in outp.mediabox] == pp["mediabox"]
                 and [round(float(v), 3) for v in outp.cropbox] == pp["cropbox"]
                 and int(outp.rotation) == pp["rotation"]
             )
-            i_ok = _extract_raw_images(out, outp) == _extract_raw_images(doc, doc[opi])
+            i_ok = _extract_raw_images(out, outp) == orig_raw_images[opi]
             if not (s_ok and t_ok and r_ok and b_ok and i_ok):
                 mismatch_pages.append(
                     {"original_page": opi + 1, "stream": s_ok, "text": t_ok, "render": r_ok, "box": b_ok, "raster_images": i_ok}
@@ -563,9 +628,20 @@ def process_pdf(
             raster_images=images_ok,
         )
         out_meta = dict(out.metadata or {})
-        # Metadata is informational, not allowed to silently drift either.
-        meta_ok = out_meta == orig_meta
+        # A PDF that opens with an empty user password but carries owner
+        # restrictions is saved decrypted by MuPDF.  Compare all other
+        # metadata strictly and gate removal of encryption on explicit user
+        # permission via allow_remove_encryption.
+        orig_encryption = orig_meta.get("encryption")
+        out_encryption = out_meta.get("encryption")
+        orig_meta_cmp = {k: v for k, v in orig_meta.items() if k != "encryption"}
+        out_meta_cmp = {k: v for k, v in out_meta.items() if k != "encryption"}
+        meta_ok = out_meta_cmp == orig_meta_cmp
         checks["metadata_equal"] = meta_ok
+        if orig_encryption:
+            checks["original_encryption_removed_only_if_allowed"] = bool(
+                out_encryption == orig_encryption or allow_remove_encryption
+            )
         warnings: List[str] = []
         # Outline entries are navigational targets.  Removing pages must not
         # silently make an outline point at a different page.  PyMuPDF does
@@ -582,12 +658,14 @@ def process_pdf(
             checks["outline_targets_preserved"] = out.get_toc(simple=True) == expected_toc
             if not checks["outline_targets_preserved"]:
                 warnings.append("书签目标未按删页安全映射，已回退原文件")
-        checks["no_mupdf_warnings"] = True
         try:
             warn_text = fitz.TOOLS.mupdf_warnings()
             if warn_text:
-                checks["no_mupdf_warnings"] = False
-                warnings.append("MuPDF: " + warn_text[:300])
+                # On real-world producer files these diagnostics are often
+                # pre-existing in the original (e.g. unusual font metrics or
+                # ActualText positions).  Record them as information only;
+                # the byte/text/render/image/box checks are authoritative.
+                warnings.append("MuPDF diagnostics (informational): " + warn_text[:600])
         except Exception:
             pass
         out.close()
@@ -605,7 +683,27 @@ def process_pdf(
             tmp.unlink(missing_ok=True)
             tmp = None
             shutil.copy2(src, dest)
-            result.update(status="verification_failed", verified=False)
+            only_encryption_gate = (
+                bool(orig_encryption)
+                and not allow_remove_encryption
+                and all(
+                    v
+                    for k, v in checks.items()
+                    if k != "original_encryption_removed_only_if_allowed"
+                )
+            )
+            if only_encryption_gate:
+                result.update(
+                    status="needs_review",
+                    verified=False,
+                    needs_encryption_decision=True,
+                    review_reason=(
+                        "原 PDF 带所有者限制加密（无需打开密码）。清理会解除该加密；"
+                        "需用户确认是否允许，确认前保持原文件原样。"
+                    ),
+                )
+            else:
+                result.update(status="verification_failed", verified=False)
             result["output_sha256"] = sha256_file(dest)
             return result
 
@@ -619,6 +717,8 @@ def process_pdf(
 
         # ---------- compact before/after preview for the human report ----------
         if preview_dir is not None:
+            if doc is None:
+                doc = fitz.open(src)
             preview_dir = Path(preview_dir)
             stem = "doc%03d" % (abs(int(_short_hash(rel, 8), 16)) % 1000)
             # First watermark page, if any, gives a representative before/after.

@@ -138,6 +138,7 @@ def _cmd_clean(args: argparse.Namespace) -> int:
             run = clean_in_place(
                 answers=answers, resume=args.resume, state_root=Path(args.state_dir) if args.state_dir else None,
                 question_batch_size=args.question_batch_size, quiet=args.quiet,
+                allow_remove_encryption=bool(args.allow_remove_encryption),
             )
         else:
             if not args.input:
@@ -150,6 +151,7 @@ def _cmd_clean(args: argparse.Namespace) -> int:
                 state_root=Path(args.state_dir) if args.state_dir else None,
                 run_id=args.run_id,
                 question_batch_size=args.question_batch_size, quiet=args.quiet,
+                allow_remove_encryption=bool(args.allow_remove_encryption),
             )
     except Exception as e:
         print("原位清理失败：%s: %s" % (type(e).__name__, e), file=sys.stderr)
@@ -307,6 +309,10 @@ def build_parser() -> argparse.ArgumentParser:
     cl.add_argument("--state-dir", default=None, help=argparse.SUPPRESS)
     cl.add_argument("--run-id", default=None, help=argparse.SUPPRESS)
     cl.add_argument("--question-batch-size", type=int, default=40)
+    cl.add_argument(
+        "--allow-remove-encryption", action="store_true",
+        help="仅在用户明确同意后使用：允许清理解除原 PDF 的所有者限制加密（仍不设打开密码/不备份）",
+    )
     cl.add_argument("--quiet", action="store_true")
     cl.set_defaults(func=_cmd_clean)
     return p

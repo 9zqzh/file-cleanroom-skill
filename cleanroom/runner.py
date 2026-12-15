@@ -192,6 +192,7 @@ def run_batch(
     answers: Optional[Dict[str, str]] = None,
     question_batch_size: int = 40,
     quiet: bool = False,
+    allow_remove_encryption: bool = False,
 ) -> Dict[str, Any]:
     output_dir = Path(output_dir).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -208,7 +209,10 @@ def run_batch(
             print("[%d/%d] %s" % (i, len(tasks), rel), flush=True)
         try:
             if src.suffix.lower() == ".pdf":
-                rec = process_pdf(src, rel, dest, answers=answers, preview_dir=preview_dir)
+                rec = process_pdf(
+                    src, rel, dest, answers=answers, preview_dir=preview_dir,
+                    allow_remove_encryption=allow_remove_encryption,
+                )
             else:
                 rec = _non_pdf_record(src, rel, dest)
         except Exception as e:

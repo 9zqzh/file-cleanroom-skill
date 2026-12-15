@@ -8,7 +8,7 @@ from pathlib import Path
 
 import fitz
 
-from cleanroom.pdf_engine import process_pdf, sha256_file
+from cleanroom.pdf_engine import _is_blank_candidate, process_pdf, sha256_file
 from cleanroom.inplace import clean_in_place
 from cleanroom.pdfops import strip_watermark_artifacts
 
@@ -80,6 +80,18 @@ def _make_one_page_watermark_pdf(path: Path) -> None:
 
 
 class EngineTests(unittest.TestCase):
+    def test_dark_page_with_light_ruled_lines_is_not_blank(self):
+        d = fitz.open()
+        p = d.new_page(width=300, height=400)
+        p.draw_rect(p.rect, color=None, fill=(0.2, 0.2, 0.2), width=0)
+        for y in range(20, 390, 15):
+            p.draw_line((10, y), (290, y), color=(0.65, 0.65, 0.65), width=0.4)
+        blank, stats = _is_blank_candidate(p)
+        self.assertFalse(blank)
+        self.assertEqual(stats["background_rgb"], [51, 51, 51])
+        self.assertGreater(stats["ink_pixels"], 24)
+        d.close()
+
     def test_body_characters_survive_pending_blank_then_apply_delete(self):
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)
@@ -135,6 +147,35 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(r["questions"][0]["status"], "open")
             self.assertEqual(len(r["answer_warnings"]), 1)
             self.assertTrue(r["verified"])
+
+
+    def test_owner_restricted_encryption_requires_explicit_permission(self):
+        with tempfile.TemporaryDirectory() as td:
+            t = Path(td)
+            raw = t / "raw.pdf"
+            _make_one_page_watermark_pdf(raw)
+            encrypted = t / "encrypted.pdf"
+            d = fitz.open(raw)
+            d.save(encrypted, encryption=fitz.PDF_ENCRYPT_AES_256,
+                   owner_pw="owner-only-secret", user_pw="",
+                   permissions=fitz.PDF_PERM_PRINT | fitz.PDF_PERM_COPY)
+            d.close()
+            encrypted.replace(raw)
+            d = fitz.open(raw)
+            self.assertEqual(d.needs_pass, 0)  # opens with empty user password
+            self.assertIn("AES", d.metadata.get("encryption", ""))
+            d.close()
+            blocked = process_pdf(raw, "encrypted.pdf", t / "blocked.pdf")
+            self.assertEqual(blocked["status"], "needs_review")
+            self.assertFalse(blocked["verified"])
+            self.assertTrue(blocked.get("needs_encryption_decision"))
+            self.assertIn("original_encryption_removed_only_if_allowed",
+                          [k for k, v in blocked["verification"]["checks"].items() if not v])
+            self.assertEqual(sha256_file(t / "blocked.pdf"), sha256_file(raw))  # untouched fallback
+            allowed = process_pdf(raw, "encrypted.pdf", t / "allowed.pdf", allow_remove_encryption=True)
+            self.assertEqual(allowed["status"], "cleaned")
+            self.assertTrue(allowed["verified"])
+            self.assertTrue(allowed["verification"]["checks"]["original_encryption_removed_only_if_allowed"])
 
 
 class InPlacePolicyTests(unittest.TestCase):

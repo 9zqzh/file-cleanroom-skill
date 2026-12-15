@@ -90,7 +90,9 @@ cd "$env:USERPROFILE\.dsh\skills\file-cleanroom"
 1. 内容流逐字节与“原流只去掉 Watermark 标记块”的期望一致；
 2. 文本抽取结果一致、72 dpi 渲染像素 SHA-256 一致；
 3. MediaBox/CropBox/旋转/页框一致；所有嵌入栅格图的原始字节摘要一致（扫描正文像素不改）；
-4. 元数据、目录/书签目标一致；`pypdf` 严格模式能重开；无 MuPDF 警告。
+4. 元数据、目录/书签目标一致；`pypdf` 严格模式能重开。渲染哈希在隔离的独立 worker 进程中计算（分别只看原稿去水印内存态 / 重开实际候选），避免 MuPDF 全局字体缓存的误报；原稿已有的 MuPDF 诊断仅记录为参考信息。
+
+部分 PDF 带“所有者限制加密”：用空用户密码能打开，但原有权限位禁止编辑。清理会解除该加密，因此默认不自动写回，状态为 `needs_review`；只有在用户明确同意后，带 `--allow-remove-encryption` 运行 `clean`/`clean --resume` 才允许。需要打开密码的文件始终不处理。
 
 然后才允许原位写回。`_report/run.json` 的 `verification.checks` 与 `_report/in_place_commit.json` 有记录。边界：为可见内容保真，未再绘制的水印资源如旧 Form/Font 可能留作不可见内部对象；这不是反取证工具。PDF 书签/跨页链接目标若因删页偏移，复验不通过则不写；样例只含指向安全页的目录项，均通过。
 
@@ -162,7 +164,7 @@ runs/<RUN_ID>/
 ## 9. 测试与实测版本
 
 - 本机 Python 3.9.13；PyMuPDF 1.26.5（MuPDF 1.26.10）、pypdf 6.18.0、Pillow 11.3.0、NumPy 1.23.5（`requirements.txt`）。
-- `python -m unittest discover -s tests -v`：8 个测试全部通过。包括原 6 个流解析/端到端测试 + 新原位策略 2 个：①无待决时直接改原路径、无备份无残留候选；②有不确定题时整批原文件不改，答完 resume 后直接写回并清除候选、日志明确 `backup_created:false`、重复 resume 不二次写。
+- `python -m unittest discover -s tests -v`：10 个测试全部通过。包括流解析/端到端、原位策略、所有者限制加密的显式授权门控，以及深色横线笔记页不被误判为空页。
 - 另用样例的临时副本验证了真实批量 `clean`：pending run 的 3 个原件哈希未变；delete 答复 resume 后只修改原件，候选副本清空；无待决样例一条命令即写回。
 - 完整中文说明即本文件；机器可读策略 `policy.json`；agent 操作入口 `SKILL.md`；核心实现 `cleanroom/inplace.py`、`pdfops.py`、`pdf_engine.py`、`runner.py`、`report.py`、`cli.py`。
 

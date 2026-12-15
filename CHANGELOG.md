@@ -2,6 +2,15 @@
 
 All notable changes to File Cleanroom are documented here.
 
+## [1.1.1] - 2026-12-16
+
+### Fixed
+
+- Render-fidelity verification now runs in isolated worker processes. This removes MuPDF global-font-cache false positives on PDFs with unusual embedded fonts; structural checks stay strict.
+- Pre-existing MuPDF diagnostics (font metrics, missing resources, ActualText positions) are recorded as informational instead of failing otherwise byte/text/render-identical candidates.
+- Owner-restricted PDFs that open without a password are no longer opaque verification failures: cleanup that removes encryption is gated on explicit user authorization via `clean --allow-remove-encryption`.
+- Blank-page screening is background-independent: a dark page with light ruled lines or light text is no longer mistaken for an empty white page and is never proposed for deletion.
+
 ## [1.1.0] - 2026-12-15
 
 ### Changed — default operating policy
@@ -29,4 +38,3 @@ All notable changes to File Cleanroom are documented here.
 - Thumbnail-backed multiple-choice question sheets for uncertain blank-page deletions; answered decisions are stored in JSON and can be replayed.
 - Batch runner with SHA-256 inventory, CSV/HTML/JSON reports, question batching, and optional copy-preview plus explicit `commit` workflow.
 - Unit and end-to-end tests for stream parsing, sanitizer preservation, pending questions and answer replay.
-

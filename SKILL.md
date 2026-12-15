@@ -32,6 +32,7 @@ user-invocable: true
 - 不确定就出选择题，默认保留。空白页绝不自动删；题单先给原页/去水印后的缩略图、风险说明与选项。不要把选择题伪装成已确认，也不要替用户填 `delete`。
 - 整页广告整页删除不留空页；非整页广告不自动做像素擦除，当前只做对象级去水印，其他留待验证 handler。
 - 数字签名/加密/异常修复结构/异常标记块/非 PDF 当前不自动改写，原样保留并在报告标记。不能对用户宣称图片、压平到扫描像素里的水印、Office 文件已经自动清理。
+- 可空用户密码打开、但带所有者限制加密的 PDF：清理必然解除该加密，属于额外决策。默认不写回（`needs_review`、`needs_encryption_decision=true`）；必须单独问用户，只有用户明确同意才在 `clean` / `clean --resume` 加 `--allow-remove-encryption`。需打开密码的 PDF 始终不处理。
 
 ## 默认工作流（一条命令为主）
 
@@ -78,7 +79,7 @@ $py = "$env:USERPROFILE\.dsh\skills\file-cleanroom\.venv\Scripts\python.exe"
 - `mode="in_place_pending"`：原文件未改，候选项在 `working_dir`，待你回答；`proposed_summary` 是候选预计值。
 - `mode="in_place"`：已直接原位写回，无备份；`summary.files_written_in_place`、`backup_created:false`、`committed_at`。每个成功记录 `in_place_committed:true`、`output` 指向原路径、`original_sha256_before`/`output_sha256` 可审计。
 - `_report/in_place_commit.json`：原位提交日志；`_report/run.json` 完整记录；`清理报告.html` 给人看；成功写回后 `runs\<id>` 里不应再有候选 PDF。
-- 写回前验证：候选流字节/文本/像素渲染哈希/页面几何/栅格原字节/元数据/目录目标/pypdf 严格重开/MuPDF 无警告；写回前重新算原件与候选哈希，候选先复制成原目录旁临时文件再校验一次，随后 `os.replace`；失败不改原文件。
+- 写回前验证：候选流字节/文本/像素渲染哈希/页面几何/栅格原字节/元数据/目录目标/pypdf 严格重开；像素哈希由独立 `render_worker` 进程计算，避免字体缓存误报，原稿已有 MuPDF 诊断仅记录。写回前重算原件与候选哈希，候选先复制成原目录旁临时文件再校验一次，随后 `os.replace`；失败或加密待授权不写回。
 - 代码：`cleanroom/inplace.py`（默认 clean/resume）、`pdfops.py`（Watermark 流过滤）、`pdf_engine.py`（清理+复验）、`runner.py`、`report.py`、`cli.py`；完整说明与限制见 `README.md`/`policy.json`。
 - 修改代码后测试：
   ```powershell

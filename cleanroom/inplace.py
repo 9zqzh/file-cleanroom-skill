@@ -256,6 +256,7 @@ def clean_in_place(
     run_id: Optional[str] = None,
     question_batch_size: int = 40,
     quiet: bool = False,
+    allow_remove_encryption: bool = False,
 ) -> Dict[str, Any]:
     """Analyze → (ask if uncertain) → atomically write back in place, no backups.
 
@@ -302,6 +303,7 @@ def clean_in_place(
         answers=answers or {},
         question_batch_size=question_batch_size,
         quiet=quiet,
+        allow_remove_encryption=allow_remove_encryption,
     )
     run["run_id"] = run_id_final
     run["created_at"] = run.get("created_at") or _now()
@@ -309,6 +311,7 @@ def clean_in_place(
     run["backup_created"] = False
     run["state_root"] = str(root)
     run["working_dir"] = str(stage_dir)
+    run["allow_remove_encryption"] = bool(allow_remove_encryption)
 
     if run.get("summary", {}).get("questions_open", 0):
         # Transaction gate: do NOT modify any original while a genuine
